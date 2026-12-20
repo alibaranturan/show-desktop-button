@@ -34,6 +34,10 @@ may require granting the permission again.
   Dock zone hides). It does not detect a Dock shown via keyboard shortcut.
 - The button size follows your Dock's `tilesize` setting; it targets a bottom Dock.
 
+## Built with Claude
+
+This project was written with [Claude Code](https://claude.com/claude-code) (Anthropic's AI coding assistant).
+
 ## License
 
 MIT

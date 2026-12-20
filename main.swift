@@ -34,6 +34,23 @@ let axQueue = DispatchQueue(label: "showdesktop.ax")
 var minimizedByUs: [AXUIElement] = []     // only touched on axQueue
 var working = false                       // only touched on the main thread
 
+var frontPID: pid_t?                      // app that was in front before we minimized (axQueue only)
+
+func pid(of w: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(w, &p); return p }
+
+/// Sorts windows front to back: apps by their topmost on-screen window, windows of one app in AX order.
+func frontToBack(_ ws: [AXUIElement]) -> [AXUIElement] {
+    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var rank: [pid_t: Int] = [:]
+    for (i, w) in info.enumerated() where (w[kCGWindowLayer as String] as? Int) == 0 {
+        if let p = w[kCGWindowOwnerPID as String] as? pid_t, rank[p] == nil { rank[p] = i }
+    }
+    return ws.enumerated().sorted { a, b in
+        let ra = rank[pid(of: a.element)] ?? Int.max, rb = rank[pid(of: b.element)] ?? Int.max
+        return ra != rb ? ra < rb : a.offset < b.offset
+    }.map { $0.element }
+}
+
 func ensureAccessibility(prompt: Bool) -> Bool {
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
     return AXIsProcessTrustedWithOptions(opts)
@@ -99,40 +116,53 @@ func minimizeAllVisible() -> Int {
         allWindows().filter { axBool($0, kAXMinimizedAttribute) == false && canMinimize($0) }
     }
     func owner(_ w: AXUIElement) -> String {
-        var pid: pid_t = 0; AXUIElementGetPid(w, &pid)
-        return NSRunningApplication(processIdentifier: pid)?.localizedName ?? "?"
+        NSRunningApplication(processIdentifier: pid(of: w))?.localizedName ?? "?"
     }
     // Finder goes last: it is the app we leave in front (like the desktop itself). Making it
     // active first stops apps such as Electron ones from "re-opening" their window on activation.
     func finderLast(_ ws: [AXUIElement]) -> [AXUIElement] {
         ws.filter { owner($0) != "Finder" } + ws.filter { owner($0) == "Finder" }
     }
-    var todo = finderLast(pending())
-    log("visible windows: \(todo.map(owner))")
+    let ordered = frontToBack(pending())                   // stacking order BEFORE we change anything
+    var todo = finderLast(ordered)
+    log("visible windows (front to back): \(ordered.map(owner))")
     guard !todo.isEmpty else { return 0 }
     NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
     Thread.sleep(forTimeInterval: 0.3)
-    var done = 0
+    var newly: [AXUIElement] = []
     for attempt in 0..<3 {
         for w in todo where minimize(w) {
-            done += 1
-            if !minimizedByUs.contains(where: { CFEqual($0, w) }) { minimizedByUs.append(w) }
+            if !newly.contains(where: { CFEqual($0, w) }) { newly.append(w) }
         }
         Thread.sleep(forTimeInterval: 0.5)
         todo = finderLast(pending())                       // anything still up (transition, slow app)?
-        log("minimize pass \(attempt + 1): \(done) done, \(todo.count) left")
+        log("minimize pass \(attempt + 1): \(newly.count) done, \(todo.count) left")
         if todo.isEmpty { break }
     }
-    return max(done, 1)
+    // Keep the whole list front to back; windows minimized now were in front of the older ones.
+    func index(_ w: AXUIElement) -> Int { ordered.firstIndex(where: { CFEqual($0, w) }) ?? Int.max }
+    let sorted = newly.enumerated().sorted { index($0.element) != index($1.element) ? index($0.element) < index($1.element) : $0.offset < $1.offset }.map { $0.element }
+    minimizedByUs = sorted + minimizedByUs.filter { old in !sorted.contains(where: { CFEqual($0, old) }) }
+    return max(newly.count, 1)
 }
 
 func restoreMinimized() {
     var n = 0
-    for w in minimizedByUs where axBool(w, kAXMinimizedAttribute) == true {   // skips closed windows
-        if axSet(w, kAXMinimizedAttribute, false) { n += 1 }
+    var restored: [AXUIElement] = []
+    // Back to front: every window restored lands on top, so the one that was in front ends up on top again.
+    for w in minimizedByUs.reversed() where axBool(w, kAXMinimizedAttribute) == true {   // skips closed windows
+        if axSet(w, kAXMinimizedAttribute, false) { n += 1; restored.append(w) }
+        Thread.sleep(forTimeInterval: 0.12)
     }
     log("restored \(n) of \(minimizedByUs.count) remembered window(s)")
     minimizedByUs.removeAll()
+    // `restored` is back to front, so its last element is the window that was on top.
+    let front = frontPID.flatMap { p in restored.last(where: { pid(of: $0) == p }) } ?? restored.last
+    if let front = front {
+        let p = pid(of: front)
+        DispatchQueue.main.async { NSRunningApplication(processIdentifier: p)?.activate() }
+        AXUIElementPerformAction(front, kAXRaiseAction as CFString)
+    }
 }
 
 func showDesktop() {
@@ -142,12 +172,16 @@ func showDesktop() {
     }
     guard !working else { return }
     working = true
+    let front = NSWorkspace.shared.frontmostApplication
     axQueue.async {
         defer { DispatchQueue.main.async { working = false } }
         leaveFullScreen()
         let n = minimizeAllVisible()
         if n == 0 { restoreMinimized() }                   // nothing left on screen -> bring them back
-        else { log("minimized \(n) window(s)") }
+        else {
+            if let f = front, f.bundleIdentifier != "com.apple.finder" { frontPID = f.processIdentifier }
+            log("minimized \(n) window(s)")
+        }
     }
 }
 

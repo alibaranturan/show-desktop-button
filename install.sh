@@ -2,10 +2,12 @@
 # Builds the app, copies it to ~/Applications and starts it at login (LaunchAgent).
 set -euo pipefail
 cd "$(dirname "$0")"
-./build.sh
+TMP="$(mktemp -d)"
+BUILD_DIR="$TMP" ./build.sh
 mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
 rm -rf "$HOME/Applications/ShowDesktopButton.app"
-cp -R ShowDesktopButton.app "$HOME/Applications/"
+cp -R "$TMP/ShowDesktopButton.app" "$HOME/Applications/"
+rm -rf "$TMP"
 LABEL="io.github.showdesktopbutton"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 cat > "$PLIST" <<PL

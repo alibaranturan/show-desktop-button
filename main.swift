@@ -13,18 +13,126 @@ let panelWidth: CGFloat = 44      // thin strip
 let edgeInset: CGFloat = 6        // gap to the screen edge
 let cornerRadius: CGFloat = 20
 
-// MARK: - Show desktop: minimize every window via the Accessibility API
-// Needs the Accessibility permission. Windows we minimized are remembered so the
-// next click restores exactly those (and not ones the user had minimized already).
-var minimizedByUs: [AXUIElement] = []
+// MARK: - Show desktop (Accessibility API)
+// Needs the Accessibility permission. Each click does this:
+//   1. Leaves full screen for every full-screen window (and waits for the Space switch).
+//   2. If any window can still be minimized -> minimizes all of them (like clicking each yellow
+//      button) and remembers them. This also catches windows opened after the last click.
+//   3. If nothing is left to minimize -> restores the windows we minimized earlier.
+// The work runs on a background queue so a slow or hung app can never freeze the button.
+
+let debugLog = CommandLine.arguments.contains("--debug")
+func log(_ s: @autoclosure () -> String) { if debugLog { print(s()); fflush(stdout) } }
+
+// Testing aid: `--test-ignore "App One,App Two"` leaves those apps alone.
+let testIgnoredApps: Set<String> = {
+    guard let i = CommandLine.arguments.firstIndex(of: "--test-ignore"), i + 1 < CommandLine.arguments.count else { return [] }
+    return Set(CommandLine.arguments[i + 1].split(separator: ",").map(String.init))
+}()
+
+let axQueue = DispatchQueue(label: "showdesktop.ax")
+var minimizedByUs: [AXUIElement] = []     // only touched on axQueue
+var working = false                       // only touched on the main thread
 
 func ensureAccessibility(prompt: Bool) -> Bool {
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
     return AXIsProcessTrustedWithOptions(opts)
 }
 
-func setMinimized(_ w: AXUIElement, _ value: Bool) -> Bool {
-    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, value as CFBoolean) == .success
+func axValue(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+}
+func axBool(_ el: AXUIElement, _ name: String) -> Bool? { axValue(el, name) as? Bool }
+func axString(_ el: AXUIElement, _ name: String) -> String? { axValue(el, name) as? String }
+func axSet(_ el: AXUIElement, _ name: String, _ value: Bool) -> Bool {
+    AXUIElementSetAttributeValue(el, name as CFString, value as CFBoolean) == .success
+}
+
+/// Standard windows of every regular, non-hidden app (other Spaces' windows are not listed by macOS).
+func allWindows() -> [AXUIElement] {
+    let me = ProcessInfo.processInfo.processIdentifier
+    var result: [AXUIElement] = []
+    for app in NSWorkspace.shared.runningApplications
+    where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden
+       && !(app.localizedName.map(testIgnoredApps.contains) ?? false) {
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(el, 0.5)           // never hang on a frozen app
+        guard let wins = axValue(el, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+        for w in wins where axString(w, kAXRoleAttribute) == kAXWindowRole
+                         && axString(w, kAXSubroleAttribute) == kAXStandardWindowSubrole {
+            result.append(w)
+        }
+    }
+    return result
+}
+
+/// True if the window has an enabled yellow (minimize) button, i.e. we are able to minimize it.
+func canMinimize(_ w: AXUIElement) -> Bool {
+    guard let b = axValue(w, kAXMinimizeButtonAttribute), CFGetTypeID(b) == AXUIElementGetTypeID() else { return false }
+    return axBool(b as! AXUIElement, kAXEnabledAttribute) ?? true
+}
+
+func minimize(_ w: AXUIElement) -> Bool {
+    if axSet(w, kAXMinimizedAttribute, true) { return true }
+    if let b = axValue(w, kAXMinimizeButtonAttribute), CFGetTypeID(b) == AXUIElementGetTypeID() {
+        return AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) == .success
+    }
+    return false
+}
+
+func leaveFullScreen() {
+    let fs = allWindows().filter { axBool($0, "AXFullScreen") == true }
+    guard !fs.isEmpty else { return }
+    log("leaving full screen: \(fs.count) window(s)")
+    for w in fs { _ = axSet(w, "AXFullScreen", false) }
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.15)
+        if !allWindows().contains(where: { axBool($0, "AXFullScreen") == true }) { break }
+    }
+    Thread.sleep(forTimeInterval: 1.0)                    // let the Space transition finish
+}
+
+func minimizeAllVisible() -> Int {
+    func pending() -> [AXUIElement] {
+        allWindows().filter { axBool($0, kAXMinimizedAttribute) == false && canMinimize($0) }
+    }
+    func owner(_ w: AXUIElement) -> String {
+        var pid: pid_t = 0; AXUIElementGetPid(w, &pid)
+        return NSRunningApplication(processIdentifier: pid)?.localizedName ?? "?"
+    }
+    // Finder goes last: it is the app we leave in front (like the desktop itself). Making it
+    // active first stops apps such as Electron ones from "re-opening" their window on activation.
+    func finderLast(_ ws: [AXUIElement]) -> [AXUIElement] {
+        ws.filter { owner($0) != "Finder" } + ws.filter { owner($0) == "Finder" }
+    }
+    var todo = finderLast(pending())
+    log("visible windows: \(todo.map(owner))")
+    guard !todo.isEmpty else { return 0 }
+    NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+    Thread.sleep(forTimeInterval: 0.3)
+    var done = 0
+    for attempt in 0..<3 {
+        for w in todo where minimize(w) {
+            done += 1
+            if !minimizedByUs.contains(where: { CFEqual($0, w) }) { minimizedByUs.append(w) }
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+        todo = finderLast(pending())                       // anything still up (transition, slow app)?
+        log("minimize pass \(attempt + 1): \(done) done, \(todo.count) left")
+        if todo.isEmpty { break }
+    }
+    return max(done, 1)
+}
+
+func restoreMinimized() {
+    var n = 0
+    for w in minimizedByUs where axBool(w, kAXMinimizedAttribute) == true {   // skips closed windows
+        if axSet(w, kAXMinimizedAttribute, false) { n += 1 }
+    }
+    log("restored \(n) of \(minimizedByUs.count) remembered window(s)")
+    minimizedByUs.removeAll()
 }
 
 func showDesktop() {
@@ -32,24 +140,14 @@ func showDesktop() {
         print("Accessibility permission missing: System Settings > Privacy & Security > Accessibility")
         return
     }
-    if !minimizedByUs.isEmpty {                       // restore
-        for w in minimizedByUs { _ = setMinimized(w, false) }
-        minimizedByUs.removeAll()
-        return
-    }
-    let me = ProcessInfo.processInfo.processIdentifier
-    for app in NSWorkspace.shared.runningApplications
-    where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden {
-        let el = AXUIElementCreateApplication(app.processIdentifier)
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &ref) == .success,
-              let wins = ref as? [AXUIElement] else { continue }
-        for w in wins {
-            var m: CFTypeRef?
-            AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &m)
-            if (m as? Bool) == true { continue }      // already minimized, leave alone
-            if setMinimized(w, true) { minimizedByUs.append(w) }
-        }
+    guard !working else { return }
+    working = true
+    axQueue.async {
+        defer { DispatchQueue.main.async { working = false } }
+        leaveFullScreen()
+        let n = minimizeAllVisible()
+        if n == 0 { restoreMinimized() }                   // nothing left on screen -> bring them back
+        else { log("minimized \(n) window(s)") }
     }
 }
 
@@ -127,6 +225,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in self?.reposition() }
+
+        if let i = CommandLine.arguments.firstIndex(of: "--test-clicks"), i + 1 < CommandLine.arguments.count {
+            for t in CommandLine.arguments[i + 1].split(separator: ",").compactMap({ Double($0) }) {   // testing aid
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { showDesktop() }
+            }
+        }
 
         // Follow the Dock: show when the cursor touches the bottom edge, hide when it leaves the Dock zone.
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }

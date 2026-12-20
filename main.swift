@@ -15,10 +15,12 @@ let cornerRadius: CGFloat = 20
 
 // MARK: - Show desktop (Accessibility API)
 // Needs the Accessibility permission. Each click does this:
-//   1. Leaves full screen for every full-screen window (and waits for the Space switch).
-//   2. If any window can still be minimized -> minimizes all of them (like clicking each yellow
-//      button) and remembers them. This also catches windows opened after the last click.
-//   3. If nothing is left to minimize -> restores the windows we minimized earlier.
+//   1. Leaves full screen for every full-screen window (continues as soon as the window is ready).
+//   2. If any window can still be minimized -> minimizes all of them at the same time (one task per
+//      app, no waiting in between) and remembers them front to back. This also catches windows
+//      opened after the last click.
+//   3. If nothing is left to minimize -> restores the windows we minimized earlier, all at once,
+//      then re-stacks them (apps back to front) so the app you were using is on top again.
 // The work runs on a background queue so a slow or hung app can never freeze the button.
 
 let debugLog = CommandLine.arguments.contains("--debug")
@@ -31,25 +33,13 @@ let testIgnoredApps: Set<String> = {
 }()
 
 let axQueue = DispatchQueue(label: "showdesktop.ax")
-var minimizedByUs: [AXUIElement] = []     // only touched on axQueue
-var working = false                       // only touched on the main thread
-
+var minimizedByUs: [AXUIElement] = []     // front to back; only touched on axQueue
 var frontPID: pid_t?                      // app that was in front before we minimized (axQueue only)
-
-func pid(of w: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(w, &p); return p }
-
-/// Sorts windows front to back: apps by their topmost on-screen window, windows of one app in AX order.
-func frontToBack(_ ws: [AXUIElement]) -> [AXUIElement] {
-    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    var rank: [pid_t: Int] = [:]
-    for (i, w) in info.enumerated() where (w[kCGWindowLayer as String] as? Int) == 0 {
-        if let p = w[kCGWindowOwnerPID as String] as? pid_t, rank[p] == nil { rank[p] = i }
-    }
-    return ws.enumerated().sorted { a, b in
-        let ra = rank[pid(of: a.element)] ?? Int.max, rb = rank[pid(of: b.element)] ?? Int.max
-        return ra != rb ? ra < rb : a.offset < b.offset
-    }.map { $0.element }
-}
+var pendingClicks = 0                     // only touched on the main thread
+var cancelTail = false                    // a new click asks a running "watch for stragglers" loop to stop
+let cancelLock = NSLock()
+func setCancel(_ v: Bool) { cancelLock.lock(); cancelTail = v; cancelLock.unlock() }
+func tailCancelled() -> Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelTail }
 
 func ensureAccessibility(prompt: Bool) -> Bool {
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
@@ -65,23 +55,40 @@ func axString(_ el: AXUIElement, _ name: String) -> String? { axValue(el, name) 
 func axSet(_ el: AXUIElement, _ name: String, _ value: Bool) -> Bool {
     AXUIElementSetAttributeValue(el, name as CFString, value as CFBoolean) == .success
 }
+func pid(of w: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(w, &p); return p }
 
-/// Standard windows of every regular, non-hidden app (other Spaces' windows are not listed by macOS).
-func allWindows() -> [AXUIElement] {
+func eligibleApps() -> [NSRunningApplication] {
     let me = ProcessInfo.processInfo.processIdentifier
-    var result: [AXUIElement] = []
-    for app in NSWorkspace.shared.runningApplications
-    where app.activationPolicy == .regular && app.processIdentifier != me && !app.isHidden
-       && !(app.localizedName.map(testIgnoredApps.contains) ?? false) {
-        let el = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(el, 0.5)           // never hang on a frozen app
-        guard let wins = axValue(el, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-        for w in wins where axString(w, kAXRoleAttribute) == kAXWindowRole
-                         && axString(w, kAXSubroleAttribute) == kAXStandardWindowSubrole {
-            result.append(w)
-        }
+    return NSWorkspace.shared.runningApplications.filter {
+        $0.activationPolicy == .regular && $0.processIdentifier != me && !$0.isHidden
+            && !($0.localizedName.map(testIgnoredApps.contains) ?? false)
     }
-    return result
+}
+
+/// Runs `body` for the given apps (default: all eligible ones) at the same time. Results keep the apps' order.
+/// Asking only the apps that have something on screen matters: idle apps can take a second to answer.
+func perApp<T>(only pids: Set<pid_t>? = nil, _ body: (AXUIElement) -> [T]) -> [T] {
+    let apps = eligibleApps().filter { pids?.contains($0.processIdentifier) ?? true }
+    var out = [[T]](repeating: [], count: apps.count)
+    let lock = NSLock()
+    DispatchQueue.concurrentPerform(iterations: apps.count) { i in
+        let el = AXUIElementCreateApplication(apps[i].processIdentifier)
+        AXUIElementSetMessagingTimeout(el, 0.5)           // never hang on a frozen app
+        let t = Date()
+        let r = body(el)
+        if debugLog, Date().timeIntervalSince(t) > 0.25 {
+            log(String(format: "  slow app: %@ %.2fs", apps[i].localizedName ?? "?", Date().timeIntervalSince(t)))
+        }
+        lock.lock(); out[i] = r; lock.unlock()
+    }
+    return out.flatMap { $0 }
+}
+
+/// Standard windows of one app (other Spaces' windows are not listed by macOS).
+func standardWindows(_ app: AXUIElement) -> [AXUIElement] {
+    (axValue(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).filter {
+        axString($0, kAXRoleAttribute) == kAXWindowRole && axString($0, kAXSubroleAttribute) == kAXStandardWindowSubrole
+    }
 }
 
 /// True if the window has an enabled yellow (minimize) button, i.e. we are able to minimize it.
@@ -98,71 +105,97 @@ func minimize(_ w: AXUIElement) -> Bool {
     return false
 }
 
+/// Eligible apps ranked by their topmost on-screen window (0 = frontmost). Fast: no Accessibility calls.
+func stackingRank() -> [pid_t: Int] {
+    let eligible = Set(eligibleApps().map { $0.processIdentifier })
+    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var rank: [pid_t: Int] = [:]
+    for (i, w) in info.enumerated() where (w[kCGWindowLayer as String] as? Int) == 0 {
+        if let p = w[kCGWindowOwnerPID as String] as? pid_t, eligible.contains(p), rank[p] == nil { rank[p] = i }
+    }
+    return rank
+}
+
+func sortFrontToBack(_ ws: [AXUIElement], _ rank: [pid_t: Int]) -> [AXUIElement] {
+    ws.enumerated().sorted { a, b in
+        let ra = rank[pid(of: a.element)] ?? Int.max, rb = rank[pid(of: b.element)] ?? Int.max
+        return ra != rb ? ra < rb : a.offset < b.offset
+    }.map { $0.element }
+}
+
 func leaveFullScreen() {
-    let fs = allWindows().filter { axBool($0, "AXFullScreen") == true }
+    let fs = perApp(only: Set(stackingRank().keys)) { standardWindows($0).filter { axBool($0, "AXFullScreen") == true } }
     guard !fs.isEmpty else { return }
     log("leaving full screen: \(fs.count) window(s)")
-    for w in fs { _ = axSet(w, "AXFullScreen", false) }
-    let deadline = Date().addingTimeInterval(3)
+    DispatchQueue.concurrentPerform(iterations: fs.count) { _ = axSet(fs[$0], "AXFullScreen", false) }
+    // Continue as soon as every window is out of full screen and can be minimized (poll, no fixed wait).
+    let deadline = Date().addingTimeInterval(2.5)
     while Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.15)
-        if !allWindows().contains(where: { axBool($0, "AXFullScreen") == true }) { break }
+        if fs.allSatisfy({ axBool($0, "AXFullScreen") == false && canMinimize($0) }) { break }
+        Thread.sleep(forTimeInterval: 0.04)
     }
-    Thread.sleep(forTimeInterval: 1.0)                    // let the Space transition finish
+}
+
+/// One concurrent sweep: every app minimizes its own visible windows right away.
+func minimizeSweep(_ pids: Set<pid_t>) -> [AXUIElement] {
+    perApp(only: pids) { app in
+        standardWindows(app).filter { axBool($0, kAXMinimizedAttribute) == false && canMinimize($0) && minimize($0) }
+    }
 }
 
 func minimizeAllVisible() -> Int {
-    func pending() -> [AXUIElement] {
-        allWindows().filter { axBool($0, kAXMinimizedAttribute) == false && canMinimize($0) }
+    let rank = stackingRank()                              // stacking order BEFORE we change anything
+    guard !rank.isEmpty else { return 0 }                  // nothing on screen
+    // Make Finder the active app first: otherwise macOS hands focus to another app, and some apps
+    // (Electron ones) re-open their window when they get activated.
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.finder" {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        Thread.sleep(forTimeInterval: 0.08)
     }
-    func owner(_ w: AXUIElement) -> String {
-        NSRunningApplication(processIdentifier: pid(of: w))?.localizedName ?? "?"
+    var newly = minimizeSweep(Set(rank.keys))
+    guard !newly.isEmpty else { return 0 }
+    // Some apps pop their window back up a moment later (e.g. when they get activated). Watch for that
+    // briefly using the cheap on-screen list and minimize such windows again. A new click cancels this.
+    var quiet = 0.0
+    while quiet < 0.7 && !tailCancelled() {
+        Thread.sleep(forTimeInterval: 0.08)
+        let onScreen = Set(stackingRank().keys)
+        if onScreen.isEmpty { quiet += 0.08; continue }
+        let more = minimizeSweep(onScreen)
+        if more.isEmpty { quiet += 0.08 } else { newly += more; quiet = 0; log("straggler(s): \(more.count)") }
     }
-    // Finder goes last: it is the app we leave in front (like the desktop itself). Making it
-    // active first stops apps such as Electron ones from "re-opening" their window on activation.
-    func finderLast(_ ws: [AXUIElement]) -> [AXUIElement] {
-        ws.filter { owner($0) != "Finder" } + ws.filter { owner($0) == "Finder" }
-    }
-    let ordered = frontToBack(pending())                   // stacking order BEFORE we change anything
-    var todo = finderLast(ordered)
-    log("visible windows (front to back): \(ordered.map(owner))")
-    guard !todo.isEmpty else { return 0 }
-    NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
-    Thread.sleep(forTimeInterval: 0.3)
-    var newly: [AXUIElement] = []
-    for attempt in 0..<3 {
-        for w in todo where minimize(w) {
-            if !newly.contains(where: { CFEqual($0, w) }) { newly.append(w) }
-        }
-        Thread.sleep(forTimeInterval: 0.5)
-        todo = finderLast(pending())                       // anything still up (transition, slow app)?
-        log("minimize pass \(attempt + 1): \(newly.count) done, \(todo.count) left")
-        if todo.isEmpty { break }
-    }
-    // Keep the whole list front to back; windows minimized now were in front of the older ones.
-    func index(_ w: AXUIElement) -> Int { ordered.firstIndex(where: { CFEqual($0, w) }) ?? Int.max }
-    let sorted = newly.enumerated().sorted { index($0.element) != index($1.element) ? index($0.element) < index($1.element) : $0.offset < $1.offset }.map { $0.element }
+    let sorted = sortFrontToBack(newly, rank)              // windows minimized now were in front of older ones
     minimizedByUs = sorted + minimizedByUs.filter { old in !sorted.contains(where: { CFEqual($0, old) }) }
-    return max(newly.count, 1)
+    return newly.count
 }
 
 func restoreMinimized() {
-    var n = 0
-    var restored: [AXUIElement] = []
-    // Back to front: every window restored lands on top, so the one that was in front ends up on top again.
-    for w in minimizedByUs.reversed() where axBool(w, kAXMinimizedAttribute) == true {   // skips closed windows
-        if axSet(w, kAXMinimizedAttribute, false) { n += 1; restored.append(w) }
-        Thread.sleep(forTimeInterval: 0.12)
-    }
-    log("restored \(n) of \(minimizedByUs.count) remembered window(s)")
+    let remembered = minimizedByUs
     minimizedByUs.removeAll()
-    // `restored` is back to front, so its last element is the window that was on top.
-    let front = frontPID.flatMap { p in restored.last(where: { pid(of: $0) == p }) } ?? restored.last
-    if let front = front {
-        let p = pid(of: front)
-        DispatchQueue.main.async { NSRunningApplication(processIdentifier: p)?.activate() }
-        AXUIElementPerformAction(front, kAXRaiseAction as CFString)
+    // 1. Everything comes back at the same time (closed windows simply fail and are dropped).
+    var ok = [Bool](repeating: false, count: remembered.count)
+    let lock = NSLock()
+    DispatchQueue.concurrentPerform(iterations: remembered.count) { i in
+        let r = axSet(remembered[i], kAXMinimizedAttribute, false)
+        lock.lock(); ok[i] = r; lock.unlock()
     }
+    let alive = remembered.enumerated().filter { ok[$0.offset] }.map { $0.element }
+    guard !alive.isEmpty else { return }
+    // 2. Re-stack: activate apps back to front, the one that was in front last.
+    //    (Let the un-minimize animations land first, otherwise a late one jumps in front.)
+    Thread.sleep(forTimeInterval: 0.2)
+    var pids: [pid_t] = []                                 // front to back
+    for w in alive where !pids.contains(pid(of: w)) { pids.append(pid(of: w)) }
+    let top = frontPID.flatMap { pids.contains($0) ? $0 : nil } ?? pids.first!
+    let order = pids.filter { $0 != top }.reversed() + [top]
+    for p in order {
+        // AXFrontmost is more reliable than NSRunningApplication.activate(), which macOS 14+ may ignore
+        // when the caller is not the active app.
+        _ = axSet(AXUIElementCreateApplication(p), kAXFrontmostAttribute, true)
+        Thread.sleep(forTimeInterval: 0.03)
+    }
+    if let w = alive.first(where: { pid(of: $0) == top }) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+    log("restored \(alive.count) window(s) of \(order.count) app(s)")
 }
 
 func showDesktop() {
@@ -170,18 +203,19 @@ func showDesktop() {
         print("Accessibility permission missing: System Settings > Privacy & Security > Accessibility")
         return
     }
-    guard !working else { return }
-    working = true
+    guard pendingClicks < 2 else { return }                // ignore click spam beyond one queued click
+    pendingClicks += 1
+    setCancel(true)                                        // stop a previous click's straggler watch
     let front = NSWorkspace.shared.frontmostApplication
     axQueue.async {
-        defer { DispatchQueue.main.async { working = false } }
+        defer { DispatchQueue.main.async { pendingClicks -= 1 } }
+        setCancel(false)
+        let t0 = Date()
         leaveFullScreen()
         let n = minimizeAllVisible()
         if n == 0 { restoreMinimized() }                   // nothing left on screen -> bring them back
-        else {
-            if let f = front, f.bundleIdentifier != "com.apple.finder" { frontPID = f.processIdentifier }
-            log("minimized \(n) window(s)")
-        }
+        else if let f = front, f.bundleIdentifier != "com.apple.finder" { frontPID = f.processIdentifier }
+        log(String(format: "%@ %d window(s) in %.2fs", n == 0 ? "restore:" : "minimized", n, Date().timeIntervalSince(t0)))
     }
 }
 

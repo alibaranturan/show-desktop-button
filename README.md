@@ -32,7 +32,7 @@ may require granting the permission again. To avoid that, sign with your own cod
 ## Notes
 
 - Full-screen windows are taken out of full screen first. Windows on other Spaces are not touched (macOS does not expose them).
-- Apps that re-open their own window when activated can pop back up; the next click minimizes them again.
+- Apps that pop their window back up right after being minimized are caught and minimized again (a short watch after each click; a new click cancels it).
 - Dock visibility is approximated from the cursor position (bottom edge reveals, leaving the
   Dock zone hides). It does not detect a Dock shown via keyboard shortcut.
 - The button size follows your Dock's `tilesize` setting; it targets a bottom Dock.
